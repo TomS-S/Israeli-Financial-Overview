@@ -45,5 +45,11 @@
         "extract-zip": "2.0.1",
         "esbuild": "0.28.2",
         "js-yaml": "4.3.2"
+    },
+    "dependencies": {
+        "israeli-bank-scrapers": "^6.13.0"
+    },
+    "allowScripts": {
+        "israeli-bank-scrapers@6.13.0": true
     }
 }

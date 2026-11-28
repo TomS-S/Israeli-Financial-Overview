@@ -15,6 +15,7 @@ COPY package.json package-lock.json ./
 
 # postinstall (ensure-rollup-native.mjs) needs to exist before npm ci
 COPY scripts ./scripts
+COPY patches ./patches
 
 # Copy packages
 COPY shared ./shared

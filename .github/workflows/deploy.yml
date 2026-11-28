@@ -7,37 +7,96 @@ on:
       - master
     tags:
       - 'v*'
+  schedule:
+    # Check for israeli-bank-scrapers updates every Sunday at 03:00 UTC
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
 
 jobs:
-  # Bump patch version on every push to main/master (skipped on tag pushes and on the
-  # bot's own follow-up commit). Uses GITHUB_TOKEN; the resulting commit/tag will not
-  # retrigger this workflow, so build-app/build-addon must `needs:` this job to see
-  # the new version in ha-addon/config.yaml + server/package.json.
-  bump-version:
+  update-scrapers:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    outputs:
+      updated: ${{ steps.check.outputs.updated }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Use Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check for latest israeli-bank-scrapers
+        id: check
+        env:
+          PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: 'true'
+        run: |
+          npm ci
+          OLD_VER=$(node -e "console.log(require('./node_modules/israeli-bank-scrapers/package.json').version)")
+          npm install israeli-bank-scrapers@latest
+          NEW_VER=$(node -e "console.log(require('./node_modules/israeli-bank-scrapers/package.json').version)")
+          echo "Old: $OLD_VER, New: $NEW_VER"
+          if [ "$OLD_VER" = "$NEW_VER" ]; then
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -f "patches/israeli-bank-scrapers+${OLD_VER}.patch" ]; then
+            npx patch-package israeli-bank-scrapers
+            rm -f "patches/israeli-bank-scrapers+${OLD_VER}.patch"
+          fi
+          npm run build -w shared
+          npm run build -w server
+          npm run build -w client
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "new_ver=$NEW_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Commit scraper update
+        if: steps.check.outputs.updated == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json patches/
+          git commit -m "chore(deps): update israeli-bank-scrapers to ${{ steps.check.outputs.new_ver }} [skip ci]"
+          git push
+
+  bump-version:
+    runs-on: ubuntu-latest
+    needs: [update-scrapers]
+    permissions:
+      contents: write
     if: >-
-      github.event_name == 'push' &&
+      always() &&
       !startsWith(github.ref, 'refs/tags/') &&
       !contains(github.event.head_commit.message, '[skip ci]') &&
-      !contains(github.event.head_commit.message, 'chore(release):')
+      !contains(github.event.head_commit.message, 'chore(release):') &&
+      (
+        github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'schedule' && needs.update-scrapers.outputs.updated == 'true')
+      )
     outputs:
       version: ${{ steps.bump.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Use Node 20
+      - name: Use Node 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Bump patch version
         id: bump
@@ -65,30 +124,28 @@ jobs:
   build-app:
     runs-on: ubuntu-latest
     needs: [bump-version]
-    if: |
-      always() &&
-      (needs.bump-version.result == 'success' || needs.bump-version.result == 'skipped')
+    if: needs.bump-version.result == 'success' || startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: read
       packages: write
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        # Pull the freshly-bumped commit (HEAD on the branch already moved by bump-version).
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.ref_name }}
 
       - name: Set Docker image name (lowercase for GHCR)
         run: echo "IMAGE_NAME=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
 
       - name: Resolve image version
         id: ver
-        # Prefer the bumped version (set on push to main); fall back to ha-addon/config.yaml on tag pushes.
         run: |
           v="${{ needs.bump-version.outputs.version }}"
           if [ -z "$v" ]; then
-            v=$(awk -F'"' '/^version:/ {print $2; exit}' ha-addon/config.yaml)
+            v=$(node -e "console.log(require('./server/package.json').version)")
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "Resolved version: $v"
@@ -100,51 +157,65 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build and push App image
+      - name: Build and push App image (amd64)
         uses: docker/build-push-action@v5
         with:
           context: .
           file: ./Dockerfile.app
           push: true
-          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          platforms: linux/amd64
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-app:${{ steps.ver.outputs.version }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-app:main
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-app:latest
           build-args: |
             VITE_APP_BUILD_VERSION=v${{ steps.ver.outputs.version }}@${{ github.sha }}
             VITE_INSTALL_KIND=docker
           cache-from: type=gha
           cache-to: type=gha,mode=max
-  sync-addon-repo:
-      needs: [build-app]
-      runs-on: ubuntu-latest
-      permissions:
-        contents: read
-      steps:
-        - name: Checkout repository
-          uses: actions/checkout@v4
 
-        - name: Resolve image version
-          id: ver
-          run: |
-            v="${{ needs.build-app.outputs.version }}"
-            echo "version=$v" >> "$GITHUB_OUTPUT"
+  build-addon:
+    runs-on: ubuntu-latest
+    needs: [build-app]
+    permissions:
+      contents: read
+      packages: write
 
-        - name: Trigger version bump in HA Repository
-          uses: peter-evans/repository-dispatch@v3
-          with:
-            token: ${{ secrets.HA_REPO_SYNC_PAT }}
-            repository: yohaybn/israeli-financial-overview-ha
-            event-type: update-version
-            client-payload: '{"version": "${{ steps.ver.outputs.version }}"}'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
+      - name: Set Docker image name (lowercase for GHCR)
+        run: echo "IMAGE_NAME=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
 
-  
-        
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push HA Add-on image (amd64)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-addon-amd64:${{ needs.build-app.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-addon-amd64:latest
+          build-args: |
+            BUILD_FROM=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-app:${{ needs.build-app.outputs.version }}
+            BUILD_VERSION=${{ needs.build-app.outputs.version }}
+            VITE_APP_BUILD_VERSION=v${{ needs.build-app.outputs.version }}@${{ github.sha }}
+            VITE_INSTALL_KIND=docker
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
