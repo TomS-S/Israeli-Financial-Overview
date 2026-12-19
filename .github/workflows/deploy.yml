@@ -50,8 +50,13 @@ jobs:
             exit 0
           fi
           if [ -f "patches/israeli-bank-scrapers+${OLD_VER}.patch" ]; then
-            npx patch-package israeli-bank-scrapers
-            rm -f "patches/israeli-bank-scrapers+${OLD_VER}.patch"
+            if npx patch-package; then
+              npx patch-package israeli-bank-scrapers
+              rm -f "patches/israeli-bank-scrapers+${OLD_VER}.patch"
+            else
+              echo "Old patch no longer applies cleanly to ${NEW_VER}; dropping old patch."
+              rm -f "patches/israeli-bank-scrapers+${OLD_VER}.patch"
+            fi
           fi
           npm run build -w shared
           npm run build -w server

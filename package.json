@@ -47,7 +47,7 @@
         "js-yaml": "4.3.2"
     },
     "dependencies": {
-        "israeli-bank-scrapers": "^6.13.0"
+        "israeli-bank-scrapers": "^6.13.3"
     },
     "allowScripts": {
         "israeli-bank-scrapers@6.13.0": true
